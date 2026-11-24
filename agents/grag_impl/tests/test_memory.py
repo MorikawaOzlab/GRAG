@@ -7,6 +7,26 @@ from agents.grag_impl.grag import GRAG
 
 
 class MemoryTests(unittest.TestCase):
+    def test_memory_keeps_latest_transitions_across_updates_and_episodes(self):
+        self.assertEqual(GRAG({}).memory.maxlen, 300_000)
+        agent = GRAG({"seed": 4, "actions": (0,), "grag_update_interval": 3,
+                      "grag_memory_capacity": 2})
+        agent.initialize_networks(1, 1)
+        with patch.object(agent, "_update_networks") as update:
+            for step in range(4):
+                action = agent.choose_action([step])
+                agent.learn([step], action, step, [step + 1], step == 3)
+                if step == 2:
+                    agent.end_episode()
+
+        update.assert_called_once()
+        self.assertEqual(len(update.call_args.args[0]), 3)
+        self.assertEqual([row["reward"] for row in agent.memory], [2, 3])
+        self.assertEqual([row["episode_id"] for row in agent.memory], [0, 1])
+        self.assertTrue(agent.memory[-1]["reached_goal"])
+        agent.choose_action([4], greedy=True)
+        self.assertEqual([row["reward"] for row in agent.memory], [2, 3])
+
     def test_configured_update_interval_controls_timing(self):
         agent = GRAG({"seed": 4, "actions": (0, 1), "grag_update_interval": 3})
         agent.initialize_networks(2, 1)
@@ -16,7 +36,7 @@ class MemoryTests(unittest.TestCase):
                 agent.learn([1, 2], action, 0, [2, 3], False)
                 if step == 0:
                     agent.end_episode()
-                self.assertEqual(update.call_count, 0)
+                self.assertEqual(update.call_count, int(step == 2))
             agent.end_episode()
             self.assertEqual(update.call_count, 1)
             self.assertEqual(len(update.call_args.args[0]), 3)
@@ -31,13 +51,14 @@ class MemoryTests(unittest.TestCase):
                 if step == 49:
                     agent.end_episode()
                 if step == 127:
-                    self.assertEqual(update.call_count, 0)
+                    self.assertEqual(update.call_count, 1)
                     agent.end_episode()
                     batch = update.call_args.args[0]
                     self.assertEqual([row["episode_id"] for row in batch], [0] * 50 + [1] * 78)
-            self.assertEqual(update.call_count, 1)
-            self.assertEqual(len(agent._update_batch), 128)
-            self.assertEqual(len(agent.trajectory), 128)
+            self.assertEqual(update.call_count, 2)
+            self.assertEqual(agent._update_batch, [])
+            self.assertFalse(hasattr(agent, "trajectory"))
+            self.assertFalse(hasattr(agent, "episodes"))
 
     def test_transitions_and_episode_boundaries(self):
         agent = GRAG({"seed": 3, "actions": ("a", "b")})
@@ -48,21 +69,28 @@ class MemoryTests(unittest.TestCase):
         agent.learn(observation, action, 1, next_observation, True)
         observation[0] = 99
         next_observation[0] = 99
-        record = agent.trajectory[0]
-        self.assertEqual(record["observation"], [1., 2.])
-        self.assertEqual(record["next_observation"], [3., 4.])
+        record = agent._update_batch[0]
+        self.assertEqual(set(record), {"state", "action", "log_prob", "epsilon", "episode_id", "next_state"})
         self.assertTrue(torch.equal(record["state"], torch.tensor([1., 2.])))
         self.assertTrue(torch.equal(record["next_state"], torch.tensor([3., 4.])))
         self.assertAlmostEqual(record["log_prob"], torch.tensor(probabilities[action]).log().item(), places=6)
-        self.assertTrue(record["reached_goal"])
         agent.end_episode()
-        self.assertEqual(len(agent.episodes), 1)
-        self.assertEqual(agent.trajectory, [])
         action = agent.choose_action([0., 0.])
         agent.learn([0., 0.], action, 0, [0., 1.], False)
         agent.end_episode()  # time limit, not goal
-        self.assertEqual([len(episode) for episode in agent.episodes], [1, 1])
-        self.assertFalse(agent.episodes[1][0]["reached_goal"])
+        self.assertEqual([row["episode_id"] for row in agent._update_batch], [0, 1])
+        self.assertEqual(agent._episode_id, 2)
+
+    def test_waiting_for_negatives_keeps_at_most_one_batch(self):
+        agent = GRAG({"seed": 3, "actions": ("a",), "grag_update_interval": 2})
+        agent.initialize_networks(1, 1)
+        for step in range(12):
+            action = agent.choose_action([0.])
+            agent.learn([0.], action, 0, [float(step)], False)
+            agent.end_episode()
+            self.assertLessEqual(len(agent._contrastive_pending), 2)
+        self.assertEqual([row["episode_id"] for row in agent._contrastive_pending], [10, 11])
+        self.assertIsNone(agent.contrastive_loss)
 
     def test_pending_and_evaluation(self):
         agent = GRAG({"seed": 4, "actions": (0, 1)})

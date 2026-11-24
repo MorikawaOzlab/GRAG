@@ -5,6 +5,8 @@ let lastCompletedJob = null, lastDrawn = null, animationHandle = null;
 let lastPreviewKey = null;
 let initialJobAdopted = false, programStopped = false;
 let liveTrainingClock = null, liveClockReceivedAt = 0;
+let reachability = null, reachabilityKey = null, reachabilityStep = null, reachabilityTimer = null;
+const formatProbability = new Intl.NumberFormat('ja-JP', {style: 'percent', maximumFractionDigits: 2}).format;
 const formatDuration = seconds => seconds < 60 ? seconds.toFixed(2) + ' 秒'
   : Math.floor(seconds / 60).toLocaleString() + ' 分 ' + (seconds % 60).toFixed(1) + ' 秒';
 const ppoMode = () => $('mode').value === 'ppo';
@@ -126,6 +128,8 @@ function trainingSettings() {
     value.grag_device = $('grag-device').value;
     value.grag_update_interval = Number($('grag-update-interval').value);
     if (!integer(value.grag_update_interval, 1, 1000000)) throw Error('更新間隔は1〜1,000,000の整数にしてください。');
+    value.grag_memory_capacity = Number($('grag-memory-capacity').value);
+    if (!integer(value.grag_memory_capacity, 1, Number.MAX_SAFE_INTEGER)) throw Error('メモリ保持件数は正の整数にしてください。');
     value.grag_contrastive_epochs = Number($('grag-contrastive-epochs').value);
     if (!integer(value.grag_contrastive_epochs, 1, 1000)) throw Error('対照学習のエポック数は1〜1000の整数にしてください。');
   }
@@ -228,7 +232,7 @@ function drawLive(data) {
   }
   animationHandle = requestAnimationFrame(animate);
 }
-function drawCountHeatmap(canvas, map, counts, zoom) {
+function drawCountHeatmap(canvas, map, counts, zoom, {scaleMax, format = value => value.toLocaleString()} = {}) {
   const context = canvas.getContext('2d');
   const stage = canvas.parentElement, style = getComputedStyle(stage);
   const paddingX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
@@ -250,20 +254,77 @@ function drawCountHeatmap(canvas, map, counts, zoom) {
   context.setTransform(density, 0, 0, density, 0, 0);
   const values = counts.flat();
   const max = Math.max(0, ...values), total = values.reduce((a, b) => a + b, 0);
+  const scale = scaleMax ?? max;
   const walls = new Set(map.obstacles.map(cell => cell.join(',')));
   context.fillStyle = '#dce6eb'; context.fillRect(0, 0, width, height);
   for (let r = 0; r < map.rows; r++) for (let c = 0; c < map.cols; c++) {
-    const wall = walls.has(r + ',' + c), ratio = max ? counts[r][c] / max : 0;
+    const wall = walls.has(r + ',' + c), ratio = scale ? counts[r][c] / scale : 0;
     context.fillStyle = wall ? '#354f60' : 'rgb(' + Math.round(255 - 35 * ratio) + ',' + Math.round(255 - 158 * ratio) + ',' + Math.round(255 - 180 * ratio) + ')';
     context.fillRect(c * unit + 1, r * unit + 1, unit - 2, unit - 2);
     if (!wall) {
       context.fillStyle = ratio > .7 ? '#fff' : '#344e5b';
       context.font = '600 ' + Math.max(1, Math.min(38 * zoom, unit * .32)) + 'px sans-serif';
       context.textAlign = 'center'; context.textBaseline = 'middle';
-      context.fillText(counts[r][c].toLocaleString(), (c + .5) * unit, (r + .5) * unit, Math.max(1, unit - 8));
+      context.fillText(format(counts[r][c]), (c + .5) * unit, (r + .5) * unit, Math.max(1, unit - 8));
     }
   }
   return {context, unit, max, total};
+}
+function drawReachability() {
+  if (!reachability) return;
+  const {map, snapshot} = reachability;
+  const {context, unit} = drawCountHeatmap($('reachability-map'), map, snapshot.probabilities, 1,
+    {scaleMax: 1, format: formatProbability});
+  const [row, col] = snapshot.goal;
+  context.strokeStyle = '#078878'; context.lineWidth = Math.max(1, unit * .05);
+  context.strokeRect((col + .05) * unit, (row + .05) * unit, .9 * unit, .9 * unit);
+}
+function reachabilityIdentity(data) {
+  return matches(data) && data.can_continue !== false && data.session_id
+    && JSON.stringify([data.session_id, data.map.goal, data.settings.max_steps]);
+}
+function scheduleReachability(data) {
+  const key = reachabilityIdentity(data) || null;
+  if (key !== reachabilityKey) {
+    reachabilityKey = key; reachabilityStep = null; reachability = null;
+    $('reachability-chart').hidden = true;
+    $('reachability-cell').textContent = 'マスにカーソルを合わせるかタップすると確率を確認できます。';
+    $('reachability-status').textContent = key ? '到達確率を計算しています。' : '学習セッションを開始すると表示します。';
+  }
+  if (!key || reachabilityTimer !== null || reachabilityStep === (data.total_steps ?? 0)) return;
+  reachabilityTimer = setTimeout(refreshReachability, 2000);
+}
+async function refreshReachability() {
+  const data = result, key = reachabilityIdentity(data);
+  if (!key) { reachabilityTimer = null; return; }
+  reachabilityStep = data.total_steps ?? 0;
+  try {
+    const snapshot = await api('/api/train/goal-reachability', {session_id: data.session_id, mode: data.mode, map_name: data.map.name});
+    if (key !== reachabilityKey || key !== reachabilityIdentity(result)) return;
+    if (!snapshot.probabilities) throw Error('この方策の到達確率は取得できません。');
+    reachabilityStep = snapshot.total_steps;
+    reachability = {map: data.map, snapshot};
+    $('reachability-chart').hidden = false;
+    $('reachability-status').textContent = `目標 [${snapshot.goal.join(', ')}] · ${snapshot.max_steps.toLocaleString()}行動以内 · 学習 ${snapshot.total_steps.toLocaleString()}ステップ時点の方策`;
+    drawReachability();
+  } catch (error) {
+    if (key === reachabilityKey && key === reachabilityIdentity(result)) {
+      $('reachability-status').textContent = reachability ? '取得できなかったため、前回の計算結果を表示しています。' : error.message;
+    }
+  } finally {
+    reachabilityTimer = null;
+    scheduleReachability(result);
+  }
+}
+function describeReachabilityCell(event) {
+  if (!reachability) return;
+  const {map, snapshot} = reachability;
+  const rect = $('reachability-map').getBoundingClientRect();
+  const row = Math.floor((event.clientY - rect.top) * map.rows / rect.height);
+  const col = Math.floor((event.clientX - rect.left) * map.cols / rect.width);
+  const probability = snapshot.probabilities[row]?.[col];
+  if (probability === undefined) return;
+  $('reachability-cell').textContent = `[${row}, ${col}] · ${probability === null ? '障害物' : formatProbability(probability)}`;
 }
 function drawHeat(map, visits) {
   heatmapMap = map;
@@ -356,7 +417,7 @@ async function openPolicyCell(row, col, anchor) {
   $('policy-set-goal').hidden = !matches(result) || result.mode !== 'grag';
   $('policy-set-goal').disabled = wall;
   redrawHeat(); positionPolicyPopup();
-  if (!matches(result) || !result.session_id) {
+  if (!matches(result) || !result.session_id || result.can_continue === false) {
     $('policy-snapshot').textContent = '「新しい学習」でAIを準備すると確認できます。';
     positionPolicyPopup(); return;
   }
@@ -383,6 +444,7 @@ function render(data) {
     drawValueMap();
   }
   result = data; syncControls();
+  scheduleReachability(data);
   if (!matches(data)) return;
   selectedMap = data.map;
   scheduleValueMap(data);
@@ -390,6 +452,7 @@ function render(data) {
   drawHeat(data.map, data.visits); drawLive(data);
 }
 async function chooseMap() {
+  scheduleReachability(result);
   valueToken++; valueGrid = null; valueKey = null; valueGoal = null; valueSnapshotGoal = null; $('value-section').hidden = true;
   $('value-warning').hidden = true;
   $('value-goal-error').hidden = true;
@@ -637,6 +700,9 @@ document.addEventListener('pointerdown', event => {
 });
 window.addEventListener('resize', () => { redrawHeat(); positionPolicyPopup(); });
 if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => redrawHeat()).observe($('heatmap').parentElement);
+$('reachability-map').onpointermove = describeReachabilityCell;
+$('reachability-map').onclick = describeReachabilityCell;
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(drawReachability).observe($('reachability-map').parentElement);
 (async function initialize() {
   try {
     const [maps, agents, config] = await Promise.all([api('/api/maps'), api('/api/agents'), api('/api/train/config')]);
@@ -646,6 +712,7 @@ if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => redrawHeat()
       epsilon: 'epsilon', epsilon_decay: 'epsilon-decay', min_epsilon: 'min-epsilon', ppo_learning_rate: 'ppo-learning-rate', ppo_hidden_size: 'ppo-hidden-size',
       crl_hidden_size: 'crl-hidden-size', crl_min_replay_size: 'crl-min-replay',
       grag_update_interval: 'grag-update-interval', grag_contrastive_epochs: 'grag-contrastive-epochs', grag_device: 'grag-device',
+      grag_memory_capacity: 'grag-memory-capacity',
       crl_device: 'sgcrl-device', crl_batch_size: 'crl-batch-size', crl_replay_cache_mb: 'crl-cache-mb' };
     for (const [key, id] of Object.entries(cppoFields)) ids['cppo_' + key] = id;
     for (const [key, id] of Object.entries(ids)) if (config[key] !== undefined) $(id).value = config[key] ?? '';
@@ -708,6 +775,11 @@ function scheduleValueMap(data) {
   $('value-section').hidden = !visible;
   if (!visible) { valueToken++; valueGrid = null; valueKey = null; closeValuePopup(); $('value-warning').hidden = true; return; }
   renderPositiveCounts(data);
+  if (data.can_continue === false) {
+    valueToken++; valueGrid = null; valueKey = null; closeValuePopup();
+    $('value-status').textContent = 'この保存結果から方策は復元できません。新しい学習を始めると価値を表示できます。';
+    return;
+  }
   if (!valueGoal) {
     valueGoal = [...data.map.goal];
     $('value-goal-row').value = valueGoal[0]; $('value-goal-col').value = valueGoal[1];
@@ -719,7 +791,7 @@ function scheduleValueMap(data) {
   if (!valueTimer) valueTimer = setTimeout(() => { valueTimer = null; refreshValueMap(result); }, 1000);
 }
 async function refreshValueMap(data = result) {
-  if (!data || data.mode !== 'grag' || !matches(data)) return;
+  if (!data || data.mode !== 'grag' || data.can_continue === false || !matches(data)) return;
   const token = ++valueToken;
   $('value-status').textContent = '価値を取得しています。';
   try {

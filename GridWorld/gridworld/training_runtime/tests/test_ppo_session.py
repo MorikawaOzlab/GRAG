@@ -1,4 +1,6 @@
+import base64
 import importlib.util
+from io import BytesIO
 import json
 import unittest
 from unittest.mock import patch
@@ -28,6 +30,19 @@ class PPOSessionTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.torch.set_num_threads(cls.threads)
 
+    def assert_same_checkpoint(self, actual, expected):
+        actual_state = actual.checkpoint()
+        expected_state = expected.checkpoint()
+        if isinstance(actual, GRAG):
+            self.assertEqual(actual_state["schema_version"], expected_state["schema_version"])
+            actual_state, expected_state = [
+                self.torch.load(BytesIO(base64.b64decode(checkpoint["state"])), weights_only=True)
+                for checkpoint in (actual_state, expected_state)
+            ]
+            self.torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)
+        else:
+            self.assertEqual(actual_state, expected_state)
+
     def test_copied_ppo_trains_reproducibly_without_using_grag(self):
         baseline = TrainingSession(MAP, SETTINGS, PPOAgentSession)
         baseline.run_batch(6)
@@ -52,7 +67,7 @@ class PPOSessionTests(unittest.TestCase):
                 restored.run_batch(3)
                 self.assertEqual(restored.history, continuous.history)
                 self.assertEqual(restored.visits, continuous.visits)
-                self.assertEqual(restored.agent.checkpoint(), continuous.agent.checkpoint())
+                self.assert_same_checkpoint(restored.agent, continuous.agent)
 
     def test_checkpoint_in_middle_of_trial_restores_ppo_rollout_and_optimizer(self):
         for agent_type in (GRAGSession, PPOAgentSession):
@@ -64,13 +79,16 @@ class PPOSessionTests(unittest.TestCase):
                 split.step()
                 saved = json.loads(json.dumps(split.result(checkpoint=True)))
                 self.assertTrue(saved["episode_state"]["active"])
-                pending_key = "episode" if issubclass(agent_type, GRAG) else "rollout"
-                self.assertGreater(len(saved["agent_checkpoint"][pending_key]), 0)
                 restored = TrainingSession.restore(saved, agent_type)
+                if isinstance(restored.agent, GRAG):
+                    self.assertEqual(len(restored.agent.memory), 2)
+                    self.torch.testing.assert_close(list(restored.agent.memory), list(split.agent.memory))
+                else:
+                    self.assertGreater(len(saved["agent_checkpoint"]["rollout"]), 0)
                 restored.run_batch(6)
                 self.assertEqual(restored.history, continuous.history)
                 self.assertEqual(restored.visits, continuous.visits)
-                self.assertEqual(restored.agent.checkpoint(), continuous.agent.checkpoint())
+                self.assert_same_checkpoint(restored.agent, continuous.agent)
 
     def test_current_ppo_evaluation_leaves_training_state_unchanged(self):
         for agent_type in (GRAGSession, PPOAgentSession):

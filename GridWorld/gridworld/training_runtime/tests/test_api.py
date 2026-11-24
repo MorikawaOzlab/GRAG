@@ -92,6 +92,33 @@ class SessionApiTests(unittest.TestCase):
             self.assertEqual(storage.load_settings()["grag_contrastive_epochs"], 3)
             self.assertEqual(storage.load_settings()["contrastive_learning_rate"], 0.0007)
 
+    def test_grag_ignores_legacy_temperature_setting(self):
+        result = self.wait(self.post("/api/train", {
+            "map_name": MAP["name"], "mode": "grag", "episodes": 1,
+            "training_settings": {"max_steps": 1, "temperature": 0.25},
+        }))
+        self.assertNotIn("temperature", result["settings"])
+        self.assertNotIn("temperature", storage.read_json(self.base_path / "training_settings.json"))
+        with patch.object(storage, "SETTINGS", self.base_path / "settings.json"):
+            self.assertNotIn("temperature", storage.load_settings())
+
+    def test_grag_start_handles_legacy_saved_sessions_without_a_checkpoint(self):
+        session = TrainingSession(MAP, SETTINGS, training_app.GRAGSession)
+        sid = "a" * 32
+        for steps in (1, 0):
+            with self.subTest(steps=steps):
+                saved = session.result(checkpoint=True)
+                saved.update(mode="grag", session_id=sid, can_continue=True,
+                             total_steps=steps, agent_checkpoint=None)
+                storage.write_json(training_app.saved_session_path(sid), saved)
+                storage.write_json(training_app.RESULT, training_app.display_result(saved))
+                self.assertEqual(self.get("/api/result")["can_continue"], steps == 0)
+
+        result = self.wait(self.post("/api/train", {"map_name": MAP["name"], "mode": "grag",
+                                                   "session_id": sid, "episodes": 1}))
+        self.assertEqual(result["session_id"], sid)
+        self.assertEqual(result["completed_episodes"], 1)
+
     def test_grag_rejects_invalid_hindsight_gamma(self):
         with self.assertRaises(HTTPError) as error:
             self.post("/api/train", {"map_name": MAP["name"], "mode": "grag", "episodes": 1,
@@ -302,19 +329,29 @@ class SessionApiTests(unittest.TestCase):
         threads = torch.get_num_threads()
         torch.set_num_threads(1)
         try:
-            with patch.object(training_app, "load_settings", return_value=ppo_settings.copy()):
+            settings = {**ppo_settings, "grag_update_interval": 4, "grag_memory_capacity": 5}
+            with patch.object(training_app, "load_settings", return_value=settings):
                 first = self.wait(self.post("/api/train", {"map_name": MAP["name"],
                                        "mode": "grag", "episodes": 2}))
                 sid = first["session_id"]
                 self.assertEqual(first["settings"]["episodes"], 2)
+                self.assertEqual(first["settings"]["grag_memory_capacity"], 5)
                 training_app.learning_sessions.clear()
                 final = self.wait(self.post("/api/train", {"map_name": MAP["name"],
                                  "mode": "grag", "episodes": 2, "session_id": sid}))
                 self.assertEqual(final["settings"]["episodes"], 4)
                 saved = storage.read_json(training_app.saved_session_path(sid))
-                self.assertIn("_actor_optimizer", saved["agent_checkpoint"]["optimizers"])
-                self.assertIn("_encoder_optimizer", saved["agent_checkpoint"]["optimizers"])
-                self.assertIsNotNone(saved["agent_checkpoint"]["generator"])
+                agent = training_app.learning_sessions[sid]["session"].agent
+                restored = TrainingSession.restore(saved, training_app.GRAGSession).agent
+                self.assertEqual(restored.memory.maxlen, 5)
+                self.assertEqual(len(restored.memory), 5)
+                torch.testing.assert_close(list(restored.memory), list(agent.memory))
+                torch.testing.assert_close(restored._generator.get_state(), agent._generator.get_state())
+                torch.testing.assert_close(restored.actor.state_dict(), agent.actor.state_dict())
+                self.assertTrue(agent.contrastive_optimizer.state)
+                torch.testing.assert_close(restored.contrastive_optimizer.state_dict(),
+                                           agent.contrastive_optimizer.state_dict())
+                torch.testing.assert_close(restored.actor_optimizer.state_dict(), agent.actor_optimizer.state_dict())
         finally:
             torch.set_num_threads(threads)
 

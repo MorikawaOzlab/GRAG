@@ -8,6 +8,85 @@ from agents.grag_impl.gridworld_adapter import GridWorldAdapter
 
 
 class ContrastiveUpdateTests(unittest.TestCase):
+    def test_encoders_output_unit_vectors(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1)})
+        agent.initialize_networks(1, 1)
+        sa_inputs = torch.tensor([[1., 1., 0.], [2., 0., 1.]])
+        goals = torch.tensor([[3.], [4.]])
+
+        for encoder, inputs in ((agent.sa_encoder, sa_inputs), (agent.goal_encoder, goals)):
+            representations = encoder(inputs)
+            torch.testing.assert_close(representations.norm(dim=-1), torch.ones(2))
+            representations[:, 0].sum().backward()
+            gradient = next(encoder.parameters()).grad
+            self.assertTrue(torch.isfinite(gradient).all())
+            self.assertGreater(gradient.abs().sum().item(), 0)
+
+    def test_zero_encoder_outputs_use_a_unit_vector(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1)})
+        agent.initialize_networks(1, 1)
+        with torch.no_grad():
+            for encoder in (agent.sa_encoder, agent.goal_encoder):
+                for parameter in encoder.parameters():
+                    parameter.zero_()
+
+        for encoder, inputs in ((agent.sa_encoder, torch.zeros(2, 3)),
+                                (agent.goal_encoder, torch.zeros(2, 1))):
+            representations = encoder(inputs)
+            expected = torch.zeros_like(representations)
+            expected[:, 0] = 1
+            torch.testing.assert_close(representations, expected)
+            representations.sum().backward()
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in encoder.parameters()))
+
+    def test_duplicate_state_actions_are_excluded_with_fixed_goal(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1), "temperature": 0.25})
+        agent.initialize_networks(1, 1)
+        batch = [
+            {"state": torch.tensor([state]), "action": action, "episode_id": i,
+             "next_state": torch.tensor([goal])}
+            for i, (state, action, goal) in enumerate([
+                (0., 0, 1.), (0., 0, 2.), (0., 1, 1.), (1., 0, 1.),
+            ])
+        ]
+        reference = next(agent.sa_encoder.parameters())
+        sa = torch.tensor([[0., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 1., 0.]]).to(reference)
+        goals = torch.tensor([[1.], [2.], [1.], [1.]]).to(reference)
+        with torch.no_grad():
+            goal_repr = agent.goal_encoder(goals)
+            sa_repr = agent.sa_encoder(sa)
+            logits = (goal_repr @ sa_repr.T) / 0.25
+            logits[0, 1] = logits[1, 0] = -torch.inf
+            expected_loss = -logits.log_softmax(dim=1).diagonal().mean()
+
+        self.assertTrue(agent._update_contrastive(batch))
+        self.assertAlmostEqual(agent.contrastive_loss, expected_loss.item(), places=6)
+
+    def test_negative_sampling_excludes_positive_groups_before_applying_the_cap(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1)})
+        groups = torch.tensor([0, 1] * 100 + [0] * 200)
+        negatives = agent._sample_contrastive_negatives(groups, groups.bincount())
+
+        for row, candidates in enumerate(negatives):
+            valid = candidates[candidates >= 0]
+            self.assertEqual(len(valid), 100 if groups[row] == 0 else 255)
+            self.assertEqual(len(valid.unique()), len(valid))
+            self.assertTrue((groups[valid] != groups[row]).all())
+
+    def test_update_waits_when_all_state_actions_match(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1)})
+        agent.initialize_networks(1, 1)
+        first = {"state": torch.tensor([0.]), "action": 0, "episode_id": 0,
+                 "next_state": torch.tensor([1.])}
+        duplicate = {**first, "episode_id": 1, "next_state": torch.tensor([2.])}
+        different = {**first, "action": 1, "episode_id": 2}
+        with patch.object(agent.contrastive_optimizer, "step", wraps=agent.contrastive_optimizer.step) as step:
+            self.assertFalse(agent._update_contrastive([first, duplicate]))
+            step.assert_not_called()
+            self.assertTrue(agent._update_contrastive([different]))
+            step.assert_called_once()
+        self.assertEqual(agent._contrastive_pending, [])
+
     def test_goal_groups_average_losses_and_update_once_within_one_episode(self):
         agent = GRAG({"seed": 1, "actions": (0, 1)})
         agent.initialize_networks(1, 1)
@@ -79,19 +158,24 @@ class ContrastiveUpdateTests(unittest.TestCase):
             agent._update_networks(transitions)
         self.assertEqual(events, ["q", "actor", "actor", "actor", "actor", "critic"])
 
-    def test_infonce_uses_dot_products(self):
-        agent = GRAG({"seed": 1, "actions": (0, 1)})
+    def test_infonce_scales_dot_products_by_temperature(self):
+        agent = GRAG({"seed": 1, "actions": (0, 1), "temperature": 0.25})
         agent.initialize_networks(1, 1)
         batch = [{"episode_id": 0, "state": torch.tensor([1.]), "action": 0,
                   "next_state": torch.tensor([3.])},
                  {"episode_id": 1, "state": torch.tensor([2.]), "action": 1,
                   "next_state": torch.tensor([4.])}]
+        with torch.no_grad():
+            sa_repr = agent.sa_encoder(torch.tensor([[1., 1., 0.], [2., 0., 1.]]))
+            goal_repr = agent.goal_encoder(torch.tensor([[3.], [4.]]))
+            scores = (goal_repr[:, None] * sa_repr[None, :]).sum(dim=-1)
+            expected_loss = -(scores / 0.25).log_softmax(dim=1).diagonal().mean()
         with patch.object(agent.sa_encoder, "forward", wraps=agent.sa_encoder.forward) as sa_forward, \
              patch.object(agent.goal_encoder, "forward", wraps=agent.goal_encoder.forward) as goal_forward:
             self.assertTrue(agent._update_contrastive(batch))
         self.assertEqual(sa_forward.call_count, 1)
         self.assertEqual(goal_forward.call_count, 1)
-        self.assertTrue(torch.isfinite(torch.tensor(agent.contrastive_loss)))
+        self.assertAlmostEqual(agent.contrastive_loss, expected_loss.item(), places=6)
 
     def test_hindsight_samples_future_within_episode(self):
         agent = GRAG({"seed": 1, "hindsight_gamma": 0.5})
@@ -142,7 +226,7 @@ class ContrastiveUpdateTests(unittest.TestCase):
         agent.end_episode()
 
         self.assertTrue(torch.isfinite(torch.tensor(agent.contrastive_loss)))
-        self.assertEqual(len(agent.episodes), 2)
+        self.assertEqual(agent._episode_id, 2)
         self.assertTrue(any(not torch.equal(a, b) for a, b in zip(before_sa, agent.sa_encoder.parameters())))
         self.assertTrue(any(not torch.equal(a, b) for a, b in zip(before_goal, agent.goal_encoder.parameters())))
         self.assertTrue(any(not torch.equal(a, b) for a, b in zip(before_actor, agent.actor.parameters())))

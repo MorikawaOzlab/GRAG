@@ -8,8 +8,10 @@
     result = train(map_data, settings, agent_type=GRAG)
 """
 
+from collections import deque
 from copy import deepcopy
 import math
+from sys import maxsize
 
 import torch
 from torch import nn
@@ -22,6 +24,7 @@ class GRAG:
     """Actorによる行動選択と、エピソード単位の経験収集を行う。"""
 
     UPDATE_INTERVAL = 128*10
+    DEFAULT_MEMORY_CAPACITY = 300_000
 
     def __init__(self, settings: dict):
         """設定と経験収集用のメモリを初期化する。"""
@@ -29,6 +32,9 @@ class GRAG:
         self.UPDATE_INTERVAL = settings.get("grag_update_interval", self.UPDATE_INTERVAL)
         if type(self.UPDATE_INTERVAL) is not int or not 1 <= self.UPDATE_INTERVAL <= 1_000_000:
             raise ValueError("grag_update_intervalは1〜1,000,000の整数にしてください。")
+        memory_capacity = settings.get("grag_memory_capacity", self.DEFAULT_MEMORY_CAPACITY)
+        if type(memory_capacity) is not int or not 1 <= memory_capacity <= maxsize:
+            raise ValueError("grag_memory_capacityは有効な正の整数にしてください。")
         self.contrastive_epochs = settings.get("grag_contrastive_epochs", 1)
         self.actions = tuple(settings.get("actions", ACTIONS))
         if not self.actions:
@@ -74,8 +80,8 @@ class GRAG:
         self.cumulative_positive_goal_counts: dict[tuple[float, ...], int] = {}
         self._contrastive_pending = []  # バッチ内に負例が揃うまで保持
         self._network_spec = None
-        self.episodes = []    # 終了したエピソードの軌跡
-        self.trajectory = []  # 現在のエピソードの遷移
+        self.memory = deque(maxlen=memory_capacity)
+        self._episode_has_steps = False
         self.pending = None   # 行動選択後、learn()を待っている情報
         self._update_batch = []  # 次の更新までに収集した遷移
         self._episode_id = 0
@@ -199,6 +205,9 @@ class GRAG:
                 raise ValueError("Actorの出力は有限の数値にしてください。")
             return logits
 
+    def _copy_goal_observation(self, observation):
+        return deepcopy(observation)
+
     @staticmethod
     def _exploration_log_probs(logits: torch.Tensor, epsilon: torch.Tensor) -> torch.Tensor:
         """Actorと一様探索を混合した行動分布の対数確率。"""
@@ -224,12 +233,13 @@ class GRAG:
 
                 # learnメソッドで学習用にメモリに記録するための一時保存
                 self.pending = {
-                    "observation": deepcopy(observation),
                     "state": state,
                     "action": action,  # actions内のインデックス
                     "log_prob": float(log_probs[action].item()),
                     "epsilon": self.epsilon,
                 }
+                if self.target_goal_encoder is not None:
+                    self.pending["observation"] = self._copy_goal_observation(observation)
 
         return self.actions[action]
 
@@ -253,15 +263,13 @@ class GRAG:
             raise RuntimeError("learn()には直前に選択した行動を渡してください。")
         
         next_state = self._prepare_state(next_observation)
-        transition = {
-            **self.pending,
-            "reward": reward,
-            "next_observation": deepcopy(next_observation),
-            "next_state": next_state,
-            "reached_goal": reached_goal,
-            "episode_id": self._episode_id,
-        }
-        self.trajectory.append(transition)
+        transition = {**self.pending, "episode_id": self._episode_id}
+        if self.achieved_goal_encoder is None:
+            transition["next_state"] = next_state
+        else:
+            transition["next_observation"] = self._copy_goal_observation(next_observation)
+        self.memory.append({**transition, "reward": reward, "reached_goal": reached_goal})
+        self._episode_has_steps = True
         self._update_batch.append(transition)
 
         self.pending = None
@@ -275,9 +283,8 @@ class GRAG:
         """ゴール到達または最大行動回数で試行が終わるたびに呼ばれる。"""
         if self.pending is not None:
             raise RuntimeError("learn()の後にend_episode()を呼んでください。")
-        if self.trajectory:
-            self.episodes.append(self.trajectory)
-            self.trajectory = []
+        if self._episode_has_steps:
+            self._episode_has_steps = False
             self._episode_id += 1
             self.epsilon = max(self.min_epsilon, self.epsilon * self.epsilon_decay)
 

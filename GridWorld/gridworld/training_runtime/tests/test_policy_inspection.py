@@ -247,15 +247,19 @@ class NeuralPolicyTests(unittest.TestCase):
                 self.assertEqual(session.result(checkpoint=True), before)
                 observation = {**MAP, "position": [1, 1]}
                 action = session.agent.choose_action(observation)
-                uses_pending = hasattr(session.agent, "_pending")
-                pending = deepcopy(session.agent._pending if uses_pending else session.agent.checkpoint())
+                is_grag = isinstance(session.agent, GRAGSession)
+                pending = deepcopy(session.agent.pending if is_grag else session.agent._pending)
                 generator = session.agent._generator.get_state().clone()
                 again = session.agent.action_probabilities(observation)
                 self.assertGreater(again[action], 0)
-                if uses_pending:
+                if is_grag:
+                    current = session.agent.pending.copy()
+                    self.torch.testing.assert_close(current.pop("state"), pending.pop("state"))
+                    self.assertEqual(current, pending)
+                else:
                     self.assertAlmostEqual(again[action], math.exp(pending[2]), places=6)
+                    self.assertEqual(session.agent._pending, pending)
                 self.assertEqual(again, probabilities)
-                self.assertEqual(session.agent._pending if uses_pending else session.agent.checkpoint(), pending)
                 self.assertTrue(self.torch.equal(generator, session.agent._generator.get_state()))
                 session.agent.learn(observation, action, 0, observation, False)
 
@@ -302,6 +306,35 @@ class PolicyApiTests(unittest.TestCase):
     get = test_api.SessionApiTests.get
     post = test_api.SessionApiTests.post
     wait = test_api.SessionApiTests.wait
+
+    @unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is required")
+    def test_grag_goal_reachability_respects_time_limit_and_collisions(self):
+        import torch
+
+        sid = "d" * 32
+        session = TrainingSession(MAP, {**PPO_SETTINGS, "max_steps": 1}, GRAGSession)
+        with torch.no_grad():
+            for parameter in session.agent.actor.parameters():
+                parameter.zero_()
+        rng = session.agent._generator.get_state().clone()
+        training_app.learning_sessions[sid] = {"mode": "grag", "session": session}
+        request = {"session_id": sid, "mode": "grag", "map_name": MAP["name"]}
+
+        one_step = self.post("/api/train/goal-reachability", request)
+        self.assertEqual(one_step["goal"], MAP["goal"])
+        self.assertEqual(one_step["probabilities"], [[0., None, .25], [0., .25, 1.]])
+
+        session.set_max_steps(2)
+        two_steps = self.post("/api/train/goal-reachability", request)
+        self.assertEqual(two_steps["max_steps"], 2)
+        self.assertEqual(two_steps["probabilities"], [[0., None, .4375], [.0625, .375, 1.]])
+
+        session.set_goal([1, 0])
+        changed = self.post("/api/train/goal-reachability", request)
+        self.assertEqual(changed["goal"], [1, 0])
+        self.assertEqual(changed["probabilities"][1][0], 1.)
+        self.assertEqual(session.total_steps, 0)
+        self.assertTrue(torch.equal(session.agent._generator.get_state(), rng))
 
     @unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is required")
     def test_grag_policy_api_uses_selected_goal(self):

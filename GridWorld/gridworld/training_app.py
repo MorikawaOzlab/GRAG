@@ -87,7 +87,7 @@ def find_session(session_id, mode, selected):
             raise ValueError("続行時は同じAIを選択してください。")
         if mode in PPO_MODES:
             configure_ppo_cpu_threads()
-        session = TrainingSession.restore(saved, LEARNING_AGENTS[mode])
+        session = TrainingSession.restore(saved, LEARNING_AGENTS[mode], allow_empty_checkpoint=mode == "grag")
         entry = {"mode": mode, "session": session}
         learning_sessions[session_id] = entry
     if entry["mode"] != mode:
@@ -279,9 +279,26 @@ class TrainingHandler(Handler):
                               for key, agent in LEARNING_AGENTS.items()])
         if path == "/api/train/config":
             settings = load_settings()
+            settings.setdefault("grag_memory_capacity", GRAGSession.DEFAULT_MEMORY_CAPACITY)
             return self.json({**settings, "episodes": DEFAULT_SKIP_EPISODES})
         if path == "/api/result":
-            return self.json(display_result(read_json(RESULT)))
+            result = display_result(read_json(RESULT))
+            sid = result.get("session_id")
+            if result.get("mode") == "grag" and result.get("can_continue") and sid:
+                with job_lock:
+                    cached = sid in learning_sessions
+                if not cached:
+                    path = saved_session_path(sid)
+                    if path.is_file():
+                        saved = read_json(path)
+                        checkpoint = saved.get("agent_checkpoint")
+                        result["can_continue"] = (
+                            GRAGSession.supports_checkpoint(checkpoint)
+                            or (checkpoint is None and saved.get("total_steps") == 0)
+                        )
+                    else:
+                        result["can_continue"] = False
+            return self.json(result)
         if path == "/api/train/status":
             with job_lock:
                 status = public_job(current_job) if current_job is not None else {"status": "idle"}
@@ -298,7 +315,7 @@ class TrainingHandler(Handler):
     def post_api(self, path, body):
         global current_job
         request = self.parse_json(body)
-        if path in ("/api/train/policy", "/api/train/grag-values"):
+        if path in ("/api/train/policy", "/api/train/grag-values", "/api/train/goal-reachability"):
             sid = request.get("session_id")
             mode = canonical_agent_mode(request.get("mode"))
             if not isinstance(mode, str) or mode not in LEARNING_AGENTS:
@@ -315,7 +332,9 @@ class TrainingHandler(Handler):
                 if mode in PPO_MODES:
                     configure_ppo_cpu_threads()
                 # 読み取りだけでは過去のモデルを常駐キャッシュへ追加しない。
-                session = TrainingSession.restore(saved, LEARNING_AGENTS[mode])
+                session = TrainingSession.restore(
+                    saved, LEARNING_AGENTS[mode], allow_empty_checkpoint=mode == "grag"
+                )
             else:
                 if entry["mode"] != mode:
                     raise ValueError("行動確率を確認するAIが学習時と一致しません。")
@@ -324,7 +343,9 @@ class TrainingHandler(Handler):
                 raise ValueError("行動確率を確認するマップが学習時と一致しません。")
             if mode in PPO_MODES:
                 configure_ppo_cpu_threads()
-            if path == "/api/train/grag-values":
+            if path == "/api/train/goal-reachability":
+                data = session.inspect_goal_reachability()
+            elif path == "/api/train/grag-values":
                 try:
                     data = session.inspect_grag_values(request.get("goal"))
                 except ValueError:
@@ -415,6 +436,9 @@ class TrainingHandler(Handler):
             if "episodes" in extra:
                 raise ValueError("試行回数は高速学習の操作で指定してください。")
             settings.update(extra)
+            settings.pop("temperature", None)
+            if mode == "grag":
+                settings.setdefault("grag_memory_capacity", GRAGSession.DEFAULT_MEMORY_CAPACITY)
             settings = {**settings, **validate_settings({**settings, "episodes": episodes})}
             sid = request.get("session_id")
             with job_lock:

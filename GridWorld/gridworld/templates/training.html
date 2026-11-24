@@ -34,6 +34,7 @@
 <div class="field sgcrl-setting" hidden><label for="crl-hidden-size">対照学習の隠れ層幅</label><input id="crl-hidden-size" type="number" min="1" step="1" value="256"></div>
 <div class="field sgcrl-setting" hidden><label for="crl-min-replay">初期収集遷移数</label><input id="crl-min-replay" type="number" min="2" step="1" value="10000"></div>
 <div class="field grag-setting" hidden><label for="grag-update-interval">GRAGの更新間隔（ステップ）</label><input id="grag-update-interval" type="number" min="1" max="1000000" step="1" value="65536"></div>
+<div class="field grag-setting" hidden><label for="grag-memory-capacity">GRAGのメモリ保持件数（新規学習時）</label><input id="grag-memory-capacity" type="number" min="1" step="1" value="300000"></div>
 <div class="field grag-setting" hidden><label for="grag-device">GRAGの計算デバイス</label><select id="grag-device"><option value="cuda">GPU（CUDA）</option><option value="auto">自動</option><option value="cpu">CPU</option></select></div>
 <div class="field grag-setting" hidden><label for="grag-contrastive-epochs">GRAGの対照学習エポック数</label><input id="grag-contrastive-epochs" type="number" min="1" max="1000" step="1" value="1"></div>
 <div class="field sgcrl-setting" hidden><label for="sgcrl-device">SGCRLの計算デバイス</label><select id="sgcrl-device"><option value="cuda">GPU（CUDA）</option><option value="auto">自動</option><option value="cpu">CPU</option></select></div>
@@ -57,7 +58,18 @@
 <p id="training-runtime" class="hint" aria-live="polite"></p>
 <p class="hint">100%到達時間は、直近100試行がすべて成功した最初の時点までの学習実行時間です。一時停止・表示待ち・評価・保存の時間は含みません。計測情報のない旧データは「記録なし」と表示します。</p>
 <section id="results" class="workbench">
+<div class="live-column">
 <section class="card live-card"><div class="card-heading"><div><p class="eyebrow">LIVE ENVIRONMENT</p><h2>試行錯誤を観察</h2></div><span id="live-indicator" class="live-indicator">待機</span></div><div class="world-stage"><canvas id="animation" width="700" height="700" role="img" aria-label="実際に学習しているAIの現在位置"></canvas><div id="skip-overlay" class="skip-overlay" hidden><span>⚡</span><strong>アニメーションを省略して学習中</strong><p>同じAIの学習が進んでいます。</p></div></div><p id="live-caption" class="live-caption">学習0回</p><div class="legend"><span><i class="legend-dot agent"></i>AI</span><span><i class="legend-dot start"></i>スタート</span><span><i class="legend-dot goal"></i>ゴール</span><span><i class="legend-dot wall"></i>障害物</span></div><p class="hint">録画や過去の試行の再生ではなく、学習器の現在位置を表示しています。</p></section>
+<section class="card heatmap-card" aria-labelledby="reachability-title">
+  <div class="card-heading"><h2 id="reachability-title">ゴール到達確率</h2></div>
+  <div id="reachability-chart" hidden>
+    <div class="world-stage heat-stage"><canvas id="reachability-map" role="img" aria-label="各マスからゴールに到達する確率" aria-describedby="reachability-status"></canvas></div>
+    <div class="heat-legend"><span>0%</span><div></div><span>100%</span></div>
+    <p id="reachability-cell" class="hint"></p>
+  </div>
+  <p id="reachability-status" class="hint">学習セッションを開始すると表示します。</p>
+</section>
+</div>
 <section id="heatmap-section" class="card heatmap-card"><div class="card-heading"><div><p class="eyebrow">VISIT HEATMAP</p><h2>訪問回数ヒートマップ</h2></div><div class="heatmap-actions"><span id="visit-count" class="chart-note">0訪問</span><button id="heat-fit" class="secondary" type="button">枠に合わせる</button><label class="heat-zoom-control" for="heat-zoom">表示倍率<input id="heat-zoom" type="range" min="50" max="250" step="25" value="100"><output id="heat-zoom-value" for="heat-zoom">100%</output></label></div></div><div class="world-stage heat-stage"><canvas id="heatmap" width="1400" height="1400" role="img" tabindex="0" aria-label="学習中の累計訪問回数。マスをクリックして行動確率を確認" aria-describedby="heatmap-help"></canvas></div><div class="heat-legend"><span>0回</span><div></div><span id="heat-max">0回</span></div><p id="heatmap-help" class="hint">マスをクリックすると、その位置での上下左右の行動確率を表示します。倍率を上げたときはスクロールして移動できます。</p><p id="heat-detail" class="hint">開始時の配置と衝突は加算しません。</p></section>
 <section id="curve-section" class="card"><div class="card-heading"><div><p class="eyebrow">LEARNING CURVE</p><h2>学習曲線</h2></div><span id="curve-count" class="chart-note">0試行</span></div><svg id="learning-curve" viewBox="0 0 760 280" class="curve" role="img" aria-label="直近100試行の平均報酬の学習曲線"></svg><p class="hint">横軸：完了した試行数 ／ 縦軸：直近100試行の平均報酬。高速学習中も更新します。</p></section>
 </section>

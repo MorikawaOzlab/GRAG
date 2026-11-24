@@ -5,6 +5,8 @@
 /* 観察とヒートマップは横並び。学習曲線は下段を全幅で使う。 */
 .workbench{align-items:start}
 .workbench>.card{height:auto;margin:0}
+.live-column{display:grid;gap:22px;min-width:0}
+.live-column>.card{margin:0}
 .workbench>#curve-section{margin-top:0;grid-column:1/-1}
 .heatmap-card{grid-column:auto}
 .heatmap-actions{display:flex;align-items:center;justify-content:flex-end;gap:20px;flex-wrap:wrap}

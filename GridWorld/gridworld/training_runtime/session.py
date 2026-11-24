@@ -290,6 +290,49 @@ class TrainingSession:
                                   "q_values": dict(zip(self.agent.actions, map(float, q[i])))}
             return {"values": grid, "goal": goal.copy(), "completed_episodes": self.completed_episodes, "total_steps": self.total_steps}
 
+    def inspect_goal_reachability(self) -> dict:
+        """Evaluate the current policy for first arrival within a fresh episode."""
+        import numpy as np
+
+        with self._lock:
+            rows, cols = self.world.map["rows"], self.world.map["cols"]
+            goal = tuple(self.world.map["goal"])
+            horizon = self.settings["max_steps"]
+            snapshot = {"goal": list(goal), "max_steps": horizon, "total_steps": self.total_steps}
+            positions = [(r, c) for r in range(rows) for c in range(cols)
+                         if (r, c) not in self.world.obstacles]
+            indices = {position: index for index, position in enumerate(positions)}
+            goal_index = indices[goal]
+            successors, probabilities = [], []
+            for position in positions:
+                if position == goal:
+                    successors.append([goal_index] * len(ACTIONS))
+                    probabilities.append([1.0 / len(ACTIONS)] * len(ACTIONS))
+                    continue
+                policy = self.inspect_policy(list(position))["probabilities"]
+                if policy is None:
+                    return {**snapshot, "probabilities": None}
+                successors.append([indices[self.world.transition(position, action)[0]] for action in ACTIONS])
+                probabilities.append([policy[action] for action in ACTIONS])
+
+        successors = np.asarray(successors).T
+        weights = np.asarray(probabilities, dtype=np.float64).T
+        weights /= weights.sum(axis=0)
+        values = np.zeros(len(positions))
+        values[goal_index] = 1.0
+        for step in range(horizon):
+            updated = (weights * values[successors]).sum(axis=0)
+            # The transition operator is non-expansive in max norm. Bound the
+            # sum of all remaining updates before stopping early.
+            change = np.max(np.abs(updated - values))
+            values = updated
+            if change * (horizon - step - 1) <= 1e-8:
+                break
+        grid = [[None] * cols for _ in range(rows)]
+        for (r, c), probability in zip(positions, values.clip(0, 1).tolist()):
+            grid[r][c] = probability
+        return {**snapshot, "probabilities": grid}
+
     def evaluate(self, *, force_greedy: bool = False) -> list[dict]:
         with self._lock:
             self.frames = evaluate_policy(self.world.map, self.settings, self.agent, force_greedy=force_greedy)
@@ -340,12 +383,14 @@ class TrainingSession:
             return result
 
     @classmethod
-    def restore(cls, result: dict, agent_type=QLearningAgent):
+    def restore(cls, result: dict, agent_type=QLearningAgent, *, allow_empty_checkpoint=False):
         session = cls(result["map"], result["settings"], agent_type)
         load = getattr(session.agent, "load_checkpoint", None)
-        if result.get("agent_checkpoint") is None or not callable(load):
+        checkpoint = result.get("agent_checkpoint")
+        if checkpoint is not None and callable(load):
+            load(checkpoint)
+        elif not (checkpoint is None and allow_empty_checkpoint and result.get("total_steps") == 0):
             raise ValueError("この学習器はアプリ再起動後の続行に対応していません。")
-        load(result["agent_checkpoint"])
         session.source_goal = list(result.get("source_goal", session.source_goal))
         session.history = deepcopy(result["history"])
         session.completed_episodes = result.get("completed_episodes", result["settings"]["episodes"])

@@ -25,11 +25,11 @@ GRAG本体の `_prepare_state` は、アダプターによる変換後に、問�
 
 ## 経験の保存
 
-通常の `choose_action` は観測、状態、行動インデックスと選択時の対数確率を
-`pending` に保持します。続く `learn` が報酬、次の観測と状態、ゴール到達の
-有無を加え、1遷移として `trajectory` に保存します。`end_episode` は
-ゴール到達や時間切れで軌跡を `episodes` に移します。評価時の
-`choose_action(..., greedy=True)` は経験を保存しません。
+`learn` は行動選択時の状態・行動・対数確率、報酬、次状態または到達ゴール用の観測、
+ゴール到達の有無を1遷移として `memory` に追加します。`grag_memory_capacity` で
+保持件数を指定できます。既定値は300,000件で、上限を超えると古い遷移から削除します。
+GridWorldの学習画面では新規学習時に設定でき、チェックポイントには保持中の遷移も保存します。
+評価時の `choose_action(..., greedy=True)` は経験を保存しません。
 到達ゴールはアダプターの `encode_achieved_goal` で変換します。これを持たない
 問題では次状態を使うため、その次元は `goal_dim` と一致する必要があります。
 `settings` の `achieved_goal_encoder` でも変換関数を指定できます。
