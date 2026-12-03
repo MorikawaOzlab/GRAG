@@ -13,7 +13,8 @@
 .heat-zoom-control{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:700;color:#42616d}
 .heat-zoom-control input{width:140px;padding:0;accent-color:#078878}
 .heat-zoom-control output{min-width:44px;font-variant-numeric:tabular-nums}
-.heat-stage{display:block;aspect-ratio:auto;min-height:0;padding:16px;overflow:auto;max-height:min(82vh,1000px);overscroll-behavior:contain}
+.heat-stage{display:block;aspect-ratio:auto;min-height:0;padding:16px;overflow:auto;max-height:min(82vh,1000px);overscroll-behavior:contain;scrollbar-width:none}
+.heat-stage::-webkit-scrollbar{display:none}
 .heat-stage canvas{display:block;max-width:none;margin:0 auto;cursor:pointer;touch-action:pan-x pan-y}
 .heat-stage canvas:focus-visible{outline:3px solid #078878;outline-offset:3px}
 .heatmap-card .heat-legend,.heatmap-card .hint{font-size:14px}

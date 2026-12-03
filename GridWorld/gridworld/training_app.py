@@ -211,7 +211,8 @@ def run_job(job: dict, selected: dict, settings: dict, mode: str) -> None:
                 publish(force=True)
                 save_requested = True
             if execution == "close":
-                save()
+                if not paused_saved or save_requested:
+                    save()
                 with job_lock:
                     job["status"] = "complete"
                     if current_job is not job and current_job.get("session_id") != job["session_id"]:
@@ -220,7 +221,6 @@ def run_job(job: dict, selected: dict, settings: dict, mode: str) -> None:
             if execution == "paused":
                 if not paused_saved or save_requested:
                     save()
-                    publish(force=True)
                     paused_saved = True
                 with job_lock:
                     job.update(status="paused", execution="paused", phase="一時停止", control_pending=False)
@@ -234,7 +234,7 @@ def run_job(job: dict, selected: dict, settings: dict, mode: str) -> None:
                         job["last_skip"] = job["total"]
                         job["_control"] = job["_after_fast"]
                 save()
-                publish(force=True)
+                paused_saved = True
                 continue
             with job_lock:
                 job.update(status="running", execution=execution,
@@ -451,6 +451,13 @@ class TrainingHandler(Handler):
                         raise ValueError("確認する学習済み方策がありません。")
                     if sid is not None:
                         session = find_session(sid, mode, selected)
+                        if execution in ("paused", "observe", "fast"):
+                            epochs = (GRAGSession.validate_contrastive_epochs(settings["grag_contrastive_epochs"])
+                                      if mode == "grag" and "grag_contrastive_epochs" in extra else None)
+                            if "max_steps" in extra:
+                                session.set_max_steps(settings["max_steps"])
+                            if epochs is not None:
+                                session.set_contrastive_epochs(epochs)
                         settings = {**session.settings, "episodes": episodes}
                     else:
                         sid = uuid4().hex

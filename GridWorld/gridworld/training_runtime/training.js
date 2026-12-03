@@ -232,6 +232,12 @@ function drawLive(data) {
   }
   animationHandle = requestAnimationFrame(animate);
 }
+function heatmapColor(ratio) {
+  const red = Math.round(255 - 35 * ratio);
+  const green = Math.round(255 - 158 * ratio);
+  const blue = Math.round(255 - 180 * ratio);
+  return `rgb(${red},${green},${blue})`;
+}
 function drawCountHeatmap(canvas, map, counts, zoom, {scaleMax, format = value => value.toLocaleString()} = {}) {
   const context = canvas.getContext('2d');
   const stage = canvas.parentElement, style = getComputedStyle(stage);
@@ -259,7 +265,7 @@ function drawCountHeatmap(canvas, map, counts, zoom, {scaleMax, format = value =
   context.fillStyle = '#dce6eb'; context.fillRect(0, 0, width, height);
   for (let r = 0; r < map.rows; r++) for (let c = 0; c < map.cols; c++) {
     const wall = walls.has(r + ',' + c), ratio = scale ? counts[r][c] / scale : 0;
-    context.fillStyle = wall ? '#354f60' : 'rgb(' + Math.round(255 - 35 * ratio) + ',' + Math.round(255 - 158 * ratio) + ',' + Math.round(255 - 180 * ratio) + ')';
+    context.fillStyle = wall ? '#354f60' : heatmapColor(ratio);
     context.fillRect(c * unit + 1, r * unit + 1, unit - 2, unit - 2);
     if (!wall) {
       context.fillStyle = ratio > .7 ? '#fff' : '#344e5b';
@@ -472,11 +478,15 @@ async function control(action, fields = {}) {
   job = await api('/api/train/control', { action, session_id: job.session_id, ...fields });
   syncControls();
 }
-async function ensureInteractive(fresh = false) {
+async function ensureInteractive(fresh = false, execution = 'paused', episodes) {
   if (fresh) closePolicyPopup(false);
-  if (!fresh && interactive()) return;
+  if (!fresh && interactive()) {
+    if (execution === 'fast') await control('skip', {episodes});
+    else if (execution === 'observe') await control('observe');
+    return;
+  }
   const settings = trainingSettings();
-  const body = { map_name: $('map-list').value, mode: $('mode').value, execution: 'paused',
+  const body = { map_name: $('map-list').value, mode: $('mode').value, execution, episodes,
     step_delay_ms: Number($('observation-speed').value), training_settings: settings };
   if (!body.map_name) throw Error('マップ作成アプリでマップを保存してください。');
   if (!fresh && matches(result) && result.can_continue) body.session_id = result.session_id;
@@ -485,10 +495,6 @@ async function ensureInteractive(fresh = false) {
   if (!body.session_id) result = { session_id: job.session_id, mode: body.mode, map: selectedMap,
     settings: { ...settings, episodes: 0 }, completed_episodes: 0, history: [], visits: Array.from({ length: selectedMap.rows }, () => Array(selectedMap.cols).fill(0)),
     live: { episode: 1, step: 0, position: selectedMap.start }, can_continue: true };
-  await control('limit', { max_steps: settings.max_steps });
-  if (body.session_id && body.mode === 'grag') {
-    await control('contrastive_epochs', { grag_contrastive_epochs: settings.grag_contrastive_epochs });
-  }
   if (matches(result)) render(result);
 }
 
@@ -534,11 +540,12 @@ async function action(kind) {
       render(result);
       message('新しいAIで計測を開始しました。直近100試行が100%になったら自動終了します。');
     }
-    else if (kind === 'observe') { await ensureInteractive(); await control('observe'); message('エージェントの試行錯誤を観察しています。'); }
+    else if (kind === 'observe') { await ensureInteractive(false, 'observe'); message('エージェントの試行錯誤を観察しています。'); }
     else if (kind === 'skip') {
       const count = Number($('batch-episodes').value);
       if (!integer(count, 1, 1000000)) throw Error('高速学習する試行回数は1〜1,000,000の整数にしてください。');
-      await ensureInteractive(); await control('skip', { episodes: count });
+      message('高速学習を準備しています…');
+      await ensureInteractive(false, 'fast', count);
       message(count.toLocaleString() + '試行を高速学習します。途中でも停止できます。');
     } else { const measuring = job?.benchmark; await control('pause'); message(measuring ? '計測を停止しています…' : kind === 'stop-fast' ? '高速学習を停止しています…' : '一時停止しています…'); }
   } catch (error) { message(error.message, true); }
@@ -820,6 +827,10 @@ async function refreshValueMap(data = result) {
   }
 }
 let selectedValueCell = null, valueAnchor = null;
+function formatValueDifference(value) {
+  if (value === 0) return '0';
+  return (value > 0 ? '+' : '') + value.toPrecision(3);
+}
 function drawValueMap() {
   const canvas = $('value-map'), context = canvas.getContext('2d');
   if (!valueGrid || !valueMap) { context.clearRect(0, 0, canvas.width, canvas.height); return; }
@@ -836,20 +847,28 @@ function drawValueMap() {
   if (canvas.height !== ph) canvas.height = ph;
   canvas.style.width = width + 'px'; canvas.style.height = height + 'px';
   context.setTransform(density, 0, 0, density, 0, 0);
-  // 正規化された表現の内積と、その方策期待値は -1〜1 に収まる。
-  $('value-min').textContent = '-1';
-  $('value-max').textContent = '+1';
+  const values = valueGrid.flat().filter(cell => cell !== null).map(cell => cell.value);
+  const origin = values[0] ?? 0;
+  const meanOffset = values.reduce((sum, value) => sum + (value - origin), 0) / Math.max(1, values.length);
+  const difference = value => (value - origin) - meanOffset;
+  const minimum = values.length ? difference(Math.min(...values)) : 0;
+  const maximum = values.length ? difference(Math.max(...values)) : 0;
+  const range = maximum - minimum;
+  $('value-min').textContent = formatValueDifference(minimum);
+  $('value-max').textContent = formatValueDifference(maximum);
   $('value-zoom-value').value = Math.round(zoom * 100) + '%';
   context.fillStyle = '#dce6eb'; context.fillRect(0, 0, width, height);
   for (let r = 0; r < valueMap.rows; r++) for (let c = 0; c < valueMap.cols; c++) {
-    const cell = valueGrid[r][c], ratio = cell ? Math.max(0, Math.min(1, (cell.value + 1) / 2)) : 0;
-    context.fillStyle = cell ? 'rgb(' + Math.round(255 - 35 * ratio) + ',' + Math.round(255 - 158 * ratio) + ',' + Math.round(255 - 180 * ratio) + ')' : '#354f60';
+    const cell = valueGrid[r][c];
+    const delta = cell ? difference(cell.value) : 0;
+    const strength = cell && range ? (delta - minimum) / range : 0;
+    context.fillStyle = cell ? heatmapColor(strength) : '#354f60';
     context.fillRect(c * unit + 1, r * unit + 1, unit - 2, unit - 2);
     if (cell) {
-      context.fillStyle = ratio > .7 ? '#fff' : '#344e5b';
+      context.fillStyle = strength > .68 ? '#fff' : '#243842';
       context.font = '600 ' + Math.max(1, Math.min(38 * zoom, unit * .32)) + 'px sans-serif';
       context.textAlign = 'center'; context.textBaseline = 'middle';
-      context.fillText(cell.value.toPrecision(3), (c + .5) * unit, (r + .5) * unit, Math.max(1, unit - 8));
+      context.fillText(formatValueDifference(delta), (c + .5) * unit, (r + .5) * unit, Math.max(1, unit - 8));
     }
   }
   if (valueSnapshotGoal) {

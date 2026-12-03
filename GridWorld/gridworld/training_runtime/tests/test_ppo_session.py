@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import unittest
 from unittest.mock import patch
+import zlib
 
 from agents.grag import GRAG
 from gridworld.storage import DEFAULT_SETTINGS
@@ -36,7 +37,8 @@ class PPOSessionTests(unittest.TestCase):
         if isinstance(actual, GRAG):
             self.assertEqual(actual_state["schema_version"], expected_state["schema_version"])
             actual_state, expected_state = [
-                self.torch.load(BytesIO(base64.b64decode(checkpoint["state"])), weights_only=True)
+                self.torch.load(BytesIO(zlib.decompress(base64.b64decode(checkpoint["state"]))),
+                                weights_only=True)
                 for checkpoint in (actual_state, expected_state)
             ]
             self.torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)

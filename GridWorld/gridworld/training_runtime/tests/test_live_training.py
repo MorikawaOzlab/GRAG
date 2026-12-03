@@ -317,6 +317,24 @@ class LiveApiTests(unittest.TestCase):
             self.state_when(lambda item: item["status"] == "paused")
             self.assertIs(training_app.learning_sessions[job["session_id"]]["session"].agent, agent)
 
+    def test_fast_start_and_resume_save_once_per_batch(self):
+        with patch.object(training_app, "write_json", wraps=storage.write_json) as write:
+            first = self.post("/api/train", {"map_name": MAP["name"], "execution": "fast",
+                                             "episodes": 2, "training_settings": {"max_steps": 1}})
+            path = training_app.saved_session_path(first["session_id"])
+            self.state_when(lambda item: item["status"] == "paused")
+            self.assertEqual([call.args[1]["completed_episodes"] for call in write.call_args_list
+                              if call.args[0] == path], [2])
+            second = self.post("/api/train", {"map_name": MAP["name"], "execution": "fast",
+                                              "session_id": first["session_id"], "episodes": 3,
+                                              "training_settings": {"max_steps": 2}})
+            state = self.state_when(lambda item: item["job_id"] == second["job_id"] and
+                                    item["status"] == "paused")
+            self.assertEqual(state["preview"]["settings"]["max_steps"], 2)
+            self.assertEqual(state["preview"]["completed_episodes"], 5)
+            self.assertEqual([call.args[1]["completed_episodes"] for call in write.call_args_list
+                              if call.args[0] == path], [2, 5])
+
     def test_skip_from_observation_returns_to_observation(self):
         with patch.dict(training_app.LEARNING_AGENTS, {"counting": CountingAgent}):
             self.post("/api/train", {"map_name": MAP["name"], "mode": "counting",
